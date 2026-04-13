@@ -167,7 +167,17 @@ logs/
 osworld_setup/s3/.vmware_lck
 osworld_setup/s3/.vmware_vms
 osworld_setup/s3/cache/
+/osworld_setup/s3/results/
+/.venv-report/
 results_parallel_*/
 results_parallel_logs/
 results_smoke_real*/
+/cache/
+/cleanup_artifacts/
+/reports/
+/results/
+/results_no_browser_*/
+/results_no_browser_*_logs/
+/.vmware_lck
+/.vmware_vms
 .DS_Store
