@@ -4,6 +4,7 @@ from typing import Dict, Optional
 from gui_agents.s3_parallel.agents.branch_agent import BranchAgent
 from gui_agents.s3_parallel.agents.tot_agent import ToTAgent
 from gui_agents.s3_parallel.agents.vm_interface import VMInterface
+from gui_agents.s3_parallel.core.trajectory import Trajectory, TrajectoryStep
 
 
 def bind_vm_to_agent(vm_interface, branch, handle, branch_id):
@@ -82,3 +83,63 @@ class ParallelOrchestrator:
                 return normalized_idx
 
         return random.choice(valid_indices)
+
+    def _run_branch_terminal_aware(
+        self,
+        branch,
+        handle,
+        instruction,
+        branch_id,
+        round_depth,
+    ):
+        current_obs = self.vm_interface.get_observation(handle)
+        trajectory = Trajectory(
+            branch_id=branch_id,
+            initial_screenshot=current_obs["screenshot"],
+            steps=[],
+            final_screenshot=None,
+            is_done=False,
+            is_failed=False,
+        )
+
+        terminal = False
+        for turn in range(round_depth):
+            if terminal:
+                trajectory.steps.append(
+                    TrajectoryStep(
+                        turn_count=turn,
+                        screenshot=current_obs["screenshot"],
+                        action_code="# terminal_noop",
+                        plan="branch already terminal",
+                        reflection=None,
+                    )
+                )
+                continue
+
+            screenshot = current_obs["screenshot"]
+            info, actions = branch.predict(instruction, current_obs)
+            action_code = self._extract_single_action(actions)
+            current_obs, _reward, _env_done, _env_info = self.vm_interface.step(
+                handle, action_code
+            )
+
+            trajectory.steps.append(
+                TrajectoryStep(
+                    turn_count=turn,
+                    screenshot=screenshot,
+                    action_code=action_code,
+                    plan=info.get("plan", ""),
+                    reflection=info.get("reflection"),
+                )
+            )
+
+            terminal_kind = self._parse_terminal_action(action_code)
+            if terminal_kind == "done":
+                trajectory.is_done = True
+                terminal = True
+            elif terminal_kind == "fail":
+                trajectory.is_failed = True
+                terminal = True
+
+        trajectory.final_screenshot = current_obs["screenshot"]
+        return trajectory
