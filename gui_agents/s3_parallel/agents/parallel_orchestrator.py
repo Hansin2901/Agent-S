@@ -1,10 +1,13 @@
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional
 
 from gui_agents.s3_parallel.agents.branch_agent import BranchAgent
 from gui_agents.s3_parallel.agents.tot_agent import ToTAgent
 from gui_agents.s3_parallel.agents.vm_interface import VMInterface
 from gui_agents.s3_parallel.core.trajectory import Trajectory, TrajectoryStep
+
+_REAL_TOT_AGENT_CLASS = ToTAgent
 
 
 def bind_vm_to_agent(vm_interface, branch, handle, branch_id):
@@ -79,6 +82,11 @@ class ParallelOrchestrator:
             normalized_idx = self._normalize_selector_output(
                 candidate, len(trajectories)
             )
+            if isinstance(self.tot_agent, _REAL_TOT_AGENT_CLASS) and isinstance(
+                candidate, int
+            ):
+                if 1 <= candidate <= len(trajectories):
+                    normalized_idx = candidate - 1
             if normalized_idx is not None:
                 return normalized_idx
 
@@ -143,3 +151,122 @@ class ParallelOrchestrator:
 
         trajectory.final_screenshot = current_obs["screenshot"]
         return trajectory
+
+    def _branch_exception_trajectory(self, branch_id, exc):
+        return Trajectory(
+            branch_id=branch_id,
+            initial_screenshot=None,
+            steps=[
+                TrajectoryStep(
+                    turn_count=0,
+                    screenshot=b"",
+                    action_code=f"# branch_exception: {type(exc).__name__}",
+                    plan="branch worker raised",
+                    reflection=str(exc),
+                )
+            ],
+            final_screenshot=None,
+            is_done=False,
+            is_failed=True,
+        )
+
+    def run(self, instruction):
+        assert self.n_branches >= 1
+        assert self.depth >= 1
+        assert self.max_steps >= 1
+
+        master_agent = BranchAgent(
+            worker_engine_params=self.worker_engine_params,
+            grounding_agent_factory=self.grounding_agent_factory,
+            grounding_agent_factory_kwargs=self.grounding_agent_factory_kwargs,
+            platform=self.platform,
+            max_trajectory_length=self.max_trajectory_length,
+            enable_reflection=self.enable_reflection,
+        )
+        winner_handle = self.vm_interface.spawn_vms(1)[0]
+
+        max_rounds = (self.max_steps + self.depth - 1) // self.depth
+        steps_used = 0
+        selected_trajectory = None
+
+        try:
+            for _round in range(max_rounds):
+                round_depth = min(self.depth, self.max_steps - steps_used)
+                if round_depth <= 0:
+                    break
+
+                if self.n_branches > 1:
+                    new_handles = self.vm_interface.clone_vm(
+                        winner_handle, self.n_branches - 1
+                    )
+                else:
+                    new_handles = []
+
+                all_handles = [winner_handle] + new_handles
+                branches = [master_agent] + [
+                    master_agent.clone() for _ in range(self.n_branches - 1)
+                ]
+
+                for branch_id in range(self.n_branches):
+                    bind_vm_to_agent(
+                        self.vm_interface,
+                        branches[branch_id],
+                        all_handles[branch_id],
+                        branch_id=branch_id,
+                    )
+
+                trajectories = [None] * self.n_branches
+                winner_idx = None
+
+                try:
+                    with ThreadPoolExecutor(max_workers=self.n_branches) as pool:
+                        future_to_idx = {
+                            pool.submit(
+                                self._run_branch_terminal_aware,
+                                branches[branch_id],
+                                all_handles[branch_id],
+                                instruction,
+                                branch_id,
+                                round_depth,
+                            ): branch_id
+                            for branch_id in range(self.n_branches)
+                        }
+
+                        for future in as_completed(future_to_idx):
+                            branch_id = future_to_idx[future]
+                            try:
+                                trajectories[branch_id] = future.result()
+                            except Exception as exc:
+                                trajectories[branch_id] = (
+                                    self._branch_exception_trajectory(branch_id, exc)
+                                )
+
+                    winner_idx = self._select_winner_with_retry(
+                        instruction, trajectories
+                    )
+                    master_agent = branches[winner_idx]
+                    winner_handle = all_handles[winner_idx]
+                    selected_trajectory = trajectories[winner_idx]
+                    steps_used += round_depth
+
+                finally:
+                    if winner_idx is None:
+                        self.vm_interface.shutdown_vms(all_handles)
+                        winner_handle = None
+                    else:
+                        loser_handles = [
+                            handle
+                            for index, handle in enumerate(all_handles)
+                            if index != winner_idx
+                        ]
+                        if loser_handles:
+                            self.vm_interface.shutdown_vms(loser_handles)
+
+                if selected_trajectory.is_done or selected_trajectory.is_failed:
+                    break
+
+        finally:
+            if winner_handle is not None:
+                self.vm_interface.shutdown_vms([winner_handle])
+
+        return selected_trajectory
