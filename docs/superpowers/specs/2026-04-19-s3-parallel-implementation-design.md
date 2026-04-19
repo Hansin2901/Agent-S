@@ -63,7 +63,7 @@ gui_agents/s3_parallel/
 
 ### 4.1 `trajectory.py`
 
-Two frozen dataclasses, no methods:
+Two plain dataclasses, no methods. Must be mutable — the orchestrator appends steps and sets `is_done`, `is_failed`, and `final_screenshot` during rollout:
 
 ```python
 @dataclass
