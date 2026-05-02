@@ -1,0 +1,29 @@
+[project]
+name = "agent-s"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic",
+    "backoff",
+    "black",
+    "fastapi",
+    "google-genai",
+    "numpy",
+    "openai",
+    "paddleocr",
+    "paddlepaddle",
+    "pandas",
+    "pyautogui",
+    "pyobjc ; platform_system == 'Darwin'",
+    "pytesseract",
+    "pywin32 ; platform_system == 'Windows'",
+    "pywinauto ; platform_system == 'Windows'",
+    "scikit-learn",
+    "tiktoken",
+    "together",
+    "toml",
+    "uvicorn",
+    "websockets",
+]

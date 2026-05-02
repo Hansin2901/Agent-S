@@ -11,10 +11,11 @@ class BranchAgent(AgentS3):
         worker_engine_params: Dict,
         grounding_agent_factory: Callable,
         grounding_agent_factory_kwargs: Optional[Dict] = None,
-        platform: str = platform_module.system().lower(),
+        platform: Optional[str] = None,
         max_trajectory_length: int = 8,
         enable_reflection: bool = True,
     ):
+        platform = platform or platform_module.system().lower()
         grounding_agent_kwargs = deepcopy(grounding_agent_factory_kwargs or {})
         grounding_agent = grounding_agent_factory(**grounding_agent_kwargs)
 
@@ -34,6 +35,7 @@ class BranchAgent(AgentS3):
             "max_trajectory_length": max_trajectory_length,
             "enable_reflection": enable_reflection,
         }
+        self.branch_id = None
 
     def clone(self) -> "BranchAgent":
         clone_init = deepcopy(self._clone_init)
@@ -70,12 +72,21 @@ class BranchAgent(AgentS3):
         cloned.grounding_agent.obs = None
         cloned.grounding_agent.last_code_agent_result = None
 
-        assert cloned is not self
-        assert cloned.executor is not self.executor
-        assert cloned.grounding_agent is not self.grounding_agent
-        assert (
-            cloned.executor.generator_agent.messages
-            is not self.executor.generator_agent.messages
-        )
+        self._validate_clone_isolated(cloned)
 
         return cloned
+
+    def _validate_clone_isolated(self, cloned: "BranchAgent") -> None:
+        checks = [
+            (cloned is not self, "agent object"),
+            (cloned.executor is not self.executor, "executor"),
+            (cloned.grounding_agent is not self.grounding_agent, "grounding agent"),
+            (
+                cloned.executor.generator_agent.messages
+                is not self.executor.generator_agent.messages,
+                "generator messages",
+            ),
+        ]
+        for is_isolated, label in checks:
+            if not is_isolated:
+                raise RuntimeError(f"BranchAgent clone isolation failed: {label}")

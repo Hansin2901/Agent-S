@@ -1,4 +1,6 @@
+import logging
 import random
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional
 
@@ -7,7 +9,7 @@ from gui_agents.s3_parallel.agents.tot_agent import ToTAgent
 from gui_agents.s3_parallel.agents.vm_interface import VMInterface
 from gui_agents.s3_parallel.core.trajectory import Trajectory, TrajectoryStep
 
-_REAL_TOT_AGENT_CLASS = ToTAgent
+logger = logging.getLogger(__name__)
 
 
 def bind_vm_to_agent(vm_interface, branch, handle, branch_id):
@@ -32,6 +34,7 @@ class ParallelOrchestrator:
         max_trajectory_length: int = 8,
         enable_reflection: bool = True,
         vm_interface: Optional[VMInterface] = None,
+        branch_round_timeout: Optional[float] = 300.0,
     ):
         self.n_branches = n_branches
         self.depth = depth
@@ -44,6 +47,7 @@ class ParallelOrchestrator:
         self.enable_reflection = enable_reflection
         self.vm_interface = vm_interface
         self.tot_agent = ToTAgent(tot_engine_params)
+        self.branch_round_timeout = branch_round_timeout
 
     def _extract_single_action(self, actions):
         if (
@@ -65,31 +69,32 @@ class ParallelOrchestrator:
     def _normalize_selector_output(self, candidate, n_branches: int):
         if not isinstance(candidate, int):
             return None
-        if 0 <= candidate < n_branches:
-            return candidate
         if 1 <= candidate <= n_branches:
             return candidate - 1
         return None
 
     def _select_winner_with_retry(self, instruction, trajectories, max_retries=2):
         valid_indices = list(range(len(trajectories)))
-        for _ in range(max_retries + 1):
+        for attempt in range(max_retries + 1):
             try:
                 candidate = self.tot_agent.select_trajectory(instruction, trajectories)
             except Exception:
+                logger.warning("selector attempt failed", exc_info=True)
                 candidate = None
 
             normalized_idx = self._normalize_selector_output(
                 candidate, len(trajectories)
             )
-            if isinstance(self.tot_agent, _REAL_TOT_AGENT_CLASS) and isinstance(
-                candidate, int
-            ):
-                if 1 <= candidate <= len(trajectories):
-                    normalized_idx = candidate - 1
+            if candidate is not None and normalized_idx is None:
+                logger.warning(
+                    "selector returned invalid candidate %r on attempt %s",
+                    candidate,
+                    attempt + 1,
+                )
             if normalized_idx is not None:
                 return normalized_idx
 
+        logger.warning("selector failed after retries; falling back to random winner")
         return random.choice(valid_indices)
 
     def _run_branch_terminal_aware(
@@ -101,6 +106,7 @@ class ParallelOrchestrator:
         round_depth,
     ):
         current_obs = self.vm_interface.get_observation(handle)
+        self._set_branch_observation(branch, current_obs)
         trajectory = Trajectory(
             branch_id=branch_id,
             initial_screenshot=current_obs["screenshot"],
@@ -130,6 +136,7 @@ class ParallelOrchestrator:
             current_obs, _reward, _env_done, _env_info = self.vm_interface.step(
                 handle, action_code
             )
+            self._set_branch_observation(branch, current_obs)
 
             trajectory.steps.append(
                 TrajectoryStep(
@@ -171,9 +178,7 @@ class ParallelOrchestrator:
         )
 
     def run(self, instruction):
-        assert self.n_branches >= 1
-        assert self.depth >= 1
-        assert self.max_steps >= 1
+        self._validate_run_configuration()
 
         master_agent = BranchAgent(
             worker_engine_params=self.worker_engine_params,
@@ -219,7 +224,8 @@ class ParallelOrchestrator:
                 winner_idx = None
 
                 try:
-                    with ThreadPoolExecutor(max_workers=self.n_branches) as pool:
+                    pool = ThreadPoolExecutor(max_workers=self.n_branches)
+                    try:
                         future_to_idx = {
                             pool.submit(
                                 self._run_branch_terminal_aware,
@@ -232,18 +238,46 @@ class ParallelOrchestrator:
                             for branch_id in range(self.n_branches)
                         }
 
-                        for future in as_completed(future_to_idx):
-                            branch_id = future_to_idx[future]
-                            try:
-                                trajectories[branch_id] = future.result()
-                            except Exception as exc:
-                                trajectories[branch_id] = (
-                                    self._branch_exception_trajectory(branch_id, exc)
+                        try:
+                            completed_futures = as_completed(
+                                future_to_idx, timeout=self.branch_round_timeout
+                            )
+                            for future in completed_futures:
+                                branch_id = future_to_idx[future]
+                                trajectories[branch_id] = self._future_trajectory(
+                                    branch_id, future
                                 )
+                        except FuturesTimeoutError as exc:
+                            logger.warning(
+                                "branch rollout timed out after %s seconds",
+                                self.branch_round_timeout,
+                            )
+                            for future, branch_id in future_to_idx.items():
+                                if trajectories[branch_id] is not None:
+                                    continue
+                                if future.done():
+                                    trajectories[branch_id] = self._future_trajectory(
+                                        branch_id, future
+                                    )
+                                else:
+                                    future.cancel()
+                                    trajectories[branch_id] = (
+                                        self._branch_exception_trajectory(
+                                            branch_id, exc
+                                        )
+                                    )
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
 
                     winner_idx = self._select_winner_with_retry(
                         instruction, trajectories
                     )
+                    if not isinstance(winner_idx, int) or not (
+                        0 <= winner_idx < len(trajectories)
+                    ):
+                        raise RuntimeError(
+                            f"failed to select a winner trajectory: {winner_idx!r}"
+                        )
                     master_agent = branches[winner_idx]
                     winner_handle = all_handles[winner_idx]
                     selected_trajectory = trajectories[winner_idx]
@@ -270,3 +304,23 @@ class ParallelOrchestrator:
                 self.vm_interface.shutdown_vms([winner_handle])
 
         return selected_trajectory
+
+    def _validate_run_configuration(self):
+        if self.n_branches < 1:
+            raise ValueError("n_branches must be at least 1")
+        if self.depth < 1:
+            raise ValueError("depth must be at least 1")
+        if self.max_steps < 1:
+            raise ValueError("max_steps must be at least 1")
+
+    def _future_trajectory(self, branch_id, future):
+        try:
+            return future.result()
+        except Exception as exc:
+            logger.warning("branch worker %s raised", branch_id, exc_info=True)
+            return self._branch_exception_trajectory(branch_id, exc)
+
+    def _set_branch_observation(self, branch, observation):
+        grounding_agent = getattr(branch, "grounding_agent", None)
+        if grounding_agent is not None:
+            grounding_agent.obs = observation
