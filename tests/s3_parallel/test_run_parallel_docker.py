@@ -69,6 +69,11 @@ class TestHelpers(unittest.TestCase):
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
+    # worker_label ---------------------------------------------------------
+    def test_worker_label(self):
+        self.assertEqual(self.rpd.worker_label(0), "worker_0")
+        self.assertEqual(self.rpd.worker_label(5), "worker_5")
+
     # build_cmd ------------------------------------------------------------
     def test_build_cmd_uses_docker_provider(self):
         cmd = self.rpd.build_cmd(0, "./results_0", self._args())
@@ -80,6 +85,8 @@ class TestHelpers(unittest.TestCase):
         )
         self.assertIn("--result_dir", cmd)
         self.assertEqual(cmd[cmd.index("--result_dir") + 1], "./results_0")
+        # Default args have domain="all", so --domain must NOT be present.
+        self.assertNotIn("--domain", cmd)
 
     def test_build_cmd_omits_unset_optionals(self):
         cmd = self.rpd.build_cmd(1, "./r", self._args(model_url="", model_api_key=""))
@@ -118,6 +125,10 @@ class TestHelpers(unittest.TestCase):
         )
         self.assertNotIn("--enable_memory_profiling", cmd)
         self.assertNotIn("--enable_latency_profiling", cmd)
+
+    def test_build_cmd_omits_headless_when_false(self):
+        cmd = self.rpd.build_cmd(0, "./r", self._args(headless=False))
+        self.assertNotIn("--headless", cmd)
 
     # child_env ------------------------------------------------------------
     def test_child_env_sets_default_image_when_missing(self):
@@ -186,6 +197,18 @@ class TestHelpers(unittest.TestCase):
     def test_parse_updated_at_returns_none_for_garbage(self):
         self.assertIsNone(self.rpd._parse_updated_at("not-a-date"))
         self.assertIsNone(self.rpd._parse_updated_at(None))
+
+    def test_format_age_seconds_handles_none(self):
+        self.assertEqual(self.rpd._format_age_seconds(None), "?")
+
+    def test_format_age_seconds_handles_garbage(self):
+        self.assertEqual(self.rpd._format_age_seconds("not-a-date"), "?")
+
+    def test_format_age_seconds_returns_seconds_suffix(self):
+        from datetime import datetime, timezone
+        recent = datetime.now(timezone.utc).isoformat()
+        out = self.rpd._format_age_seconds(recent)
+        self.assertTrue(out.endswith("s"))
 
     # read_score -----------------------------------------------------------
     def test_read_score_empty_dir(self):
