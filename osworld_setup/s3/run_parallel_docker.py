@@ -290,9 +290,229 @@ def format_progress_line(rollout_idx: int, progress: dict | None) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 def main() -> None:
     args = config()
-    raise NotImplementedError("Filled in by Task 4")
+
+    if args.num_parallel < 1:
+        logger.error("--num_parallel must be >= 1 (got %d)", args.num_parallel)
+        sys.exit(2)
+    n = args.num_parallel
+    logger.info(f"Launching {n} parallel Docker rollouts")
+
+    # Resource warning. DockerProvider reserves RAM_SIZE=4G per container.
+    total_ram_gb = n * RAM_PER_CONTAINER_GB
+    logger.info(
+        f"Resource note: {n} containers × {RAM_PER_CONTAINER_GB}GB RAM "
+        f"≈ {total_ram_gb}GB host RAM reserved (plus 4 vCPU each)."
+    )
+
+    if shutil.which("docker") is None:
+        logger.error("`docker` CLI not found on PATH — aborting.")
+        sys.exit(2)
+
+    placeholder = args.path_to_vm
+    if not os.path.exists(placeholder):
+        logger.warning(
+            "path_to_vm placeholder %s does not exist; creating an empty file. "
+            "(The webtop image ignores the mount, but Docker still needs a target.)",
+            placeholder,
+        )
+        os.makedirs(os.path.dirname(placeholder) or ".", exist_ok=True)
+        open(placeholder, "ab").close()
+
+    result_dirs = [f"{args.result_dir_prefix}_{i}" for i in range(n)]
+    for rd in result_dirs:
+        os.makedirs(rd, exist_ok=True)
+
+    log_root = args.result_dir_prefix + "_logs"
+    os.makedirs(log_root, exist_ok=True)
+
+    logger.info("Rollout plan:")
+    for i, rd in enumerate(result_dirs):
+        logger.info(f"  [{i}] {worker_label(i)} → {rd}")
+
+    config_path = os.path.join(log_root, "run_config.json")
+    with open(config_path, "w") as f:
+        json.dump(
+            {
+                "num_parallel": n,
+                "result_dirs": result_dirs,
+                "docker_image": os.environ.get("OSWORLD_DOCKER_IMAGE", DEFAULT_DOCKER_IMAGE),
+                "proxy_config_file": os.environ.get("PROXY_CONFIG_FILE"),
+                **vars(args),
+            },
+            f,
+            indent=2,
+        )
+    logger.info(f"Config saved to {config_path}")
+
+    active = [None] * n  # (idx, result_dir, proc, log_fh)
+    launched_at: dict[int, float] = {}
+    last_progress_at: dict[int, float | None] = {}
+    retry_counts: dict[int, int] = {}
+    env_for_children = child_env()
+
+    def _start_rollout(i: int, result_dir: str, retry_idx: int):
+        progress_file = os.path.join(result_dir, ".rollout_progress.json")
+        for stale_path in (progress_file, progress_file + ".tmp"):
+            if os.path.exists(stale_path):
+                try:
+                    os.remove(stale_path)
+                except OSError:
+                    pass
+
+        cmd = build_cmd(i, result_dir, args)
+        log_suffix = "" if retry_idx == 0 else f"_retry{retry_idx}"
+        log_file = os.path.join(log_root, f"rollout_{i}{log_suffix}.log")
+        log_fh = open(log_file, "w")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=SCRIPT_DIR,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=env_for_children,
+        )
+        launched_at[i] = time.time()
+        last_progress_at[i] = None
+        logger.info(
+            "Started rollout %s (attempt %s, PID %s) — log: %s",
+            i,
+            retry_idx + 1,
+            proc.pid,
+            log_file,
+        )
+        return (i, result_dir, proc, log_fh)
+
+    for i, rd in enumerate(result_dirs):
+        retry_counts[i] = 0
+        active[i] = _start_rollout(i, rd, retry_counts[i])
+
+    def _shutdown(signum, frame):
+        logger.warning("Interrupt received — terminating all rollouts...")
+        for _, _, proc, lf in active:
+            if proc.poll() is None:
+                proc.terminate()
+            lf.close()
+        sys.exit(1)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    start = time.time()
+    finished_indices: set[int] = set()
+
+    while len(finished_indices) < len(active):
+        time.sleep(max(args.status_poll_sec, 1.0))
+        now_ts = time.time()
+
+        logger.info("Live rollout status:")
+        for i, result_dir, proc, _ in active:
+            if i in finished_indices:
+                continue
+            progress = read_rollout_progress(result_dir)
+            if progress:
+                parsed = _parse_updated_at(progress.get("updated_at"))
+                if parsed is not None:
+                    last_progress_at[i] = parsed
+            logger.info(format_progress_line(i, progress))
+
+        # Idle-timeout watchdog.
+        if args.rollout_idle_timeout_sec > 0:
+            for i, result_dir, proc, log_fh in active:
+                if i in finished_indices or proc.poll() is not None:
+                    continue
+                last_seen = last_progress_at.get(i) or launched_at.get(i, now_ts)
+                idle_sec = now_ts - last_seen
+                if idle_sec <= args.rollout_idle_timeout_sec:
+                    continue
+                logger.error(
+                    "Rollout %s appears stalled for %.0fs (limit %.0fs) — terminating.",
+                    i, idle_sec, args.rollout_idle_timeout_sec,
+                )
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    logger.error("Rollout %s did not exit after terminate; killing.", i)
+                    proc.kill()
+                    proc.wait(timeout=5)
+                log_fh.close()
+                if retry_counts[i] < args.rollout_max_retries:
+                    retry_counts[i] += 1
+                    logger.warning(
+                        "Retrying rollout %s after stall (%s/%s retries used).",
+                        i, retry_counts[i], args.rollout_max_retries,
+                    )
+                    active[i] = _start_rollout(i, result_dir, retry_counts[i])
+                    continue
+
+                finished_indices.add(i)
+                completed, score = read_score(
+                    result_dir, args.action_space, args.observation_type, args.model
+                )
+                rate = score / completed * 100 if completed else 0
+                logger.info(
+                    f"Rollout {i} done (stalled-timeout) — {completed} tasks, "
+                    f"score {rate:.1f}% — {result_dir}"
+                )
+
+        # Exit-code reaper + retry on non-zero exit.
+        for i, result_dir, proc, log_fh in active:
+            if i in finished_indices:
+                continue
+            rc = proc.poll()
+            if rc is None:
+                continue
+            log_fh.close()
+            if rc != 0 and retry_counts[i] < args.rollout_max_retries:
+                retry_counts[i] += 1
+                logger.warning(
+                    "Retrying rollout %s after non-zero exit rc=%s (%s/%s retries used).",
+                    i, rc, retry_counts[i], args.rollout_max_retries,
+                )
+                active[i] = _start_rollout(i, result_dir, retry_counts[i])
+                continue
+            finished_indices.add(i)
+            completed, score = read_score(
+                result_dir, args.action_space, args.observation_type, args.model
+            )
+            status = "OK" if rc == 0 else f"rc={rc}"
+            rate = score / completed * 100 if completed else 0
+            logger.info(
+                f"Rollout {i} done ({status}) — {completed} tasks, "
+                f"score {rate:.1f}% — {result_dir}"
+            )
+
+        still_running = len(active) - len(finished_indices)
+        if still_running > 0:
+            elapsed = (time.time() - start) / 60
+            logger.info(f"{still_running} rollout(s) still running — {elapsed:.1f} min elapsed")
+
+    elapsed = (time.time() - start) / 60
+    logger.info(f"\nAll {n} rollouts finished in {elapsed:.1f} minutes.")
+
+    logger.info("\nPer-rollout results:")
+    for i, (_, result_dir, _, _) in enumerate(active):
+        completed, score = read_score(
+            result_dir, args.action_space, args.observation_type, args.model
+        )
+        rate = score / completed * 100 if completed else 0
+        logger.info(f"  Rollout {i}: {completed} tasks, {rate:.1f}% success — {result_dir}")
+
+    model_subdirs = " \\\n    ".join(
+        f"{rd}/{args.action_space}/{args.observation_type}/{args.model}"
+        for rd in result_dirs
+    )
+    logger.info(
+        f"\nNext step — generate BBON facts:\n\n"
+        f"  python bbon/generate_facts.py \\\n"
+        f"    --results-dirs \\\n    {model_subdirs} \\\n"
+        f"    --model {args.model} --engine-type {args.model_provider} --temperature 1.0\n"
+    )
 
 
 if __name__ == "__main__":
