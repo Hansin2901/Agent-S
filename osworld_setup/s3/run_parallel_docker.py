@@ -209,6 +209,7 @@ def child_env(parent_env: dict | None = None) -> dict:
 
 
 def read_score(result_dir: str, action_space: str, obs_type: str, model: str) -> tuple:
+    """Return (completed_tasks, total_score) from a result directory."""
     target = os.path.join(result_dir, action_space, obs_type, model)
     if not os.path.exists(target):
         return 0, 0.0
@@ -221,7 +222,8 @@ def read_score(result_dir: str, action_space: str, obs_type: str, model: str) ->
             result_file = os.path.join(domain_path, eid, "result.txt")
             if os.path.exists(result_file):
                 try:
-                    scores.append(float(open(result_file).read().strip()))
+                    with open(result_file) as fh:
+                        scores.append(float(fh.read().strip()))
                 except Exception:
                     scores.append(0.0)
     return len(scores), sum(scores)
