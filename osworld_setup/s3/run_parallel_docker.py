@@ -451,12 +451,18 @@ def main() -> None:
                     continue
 
                 finished_indices.add(i)
+                stall_rc = proc.poll()
+                stall_status = (
+                    "stalled-timeout"
+                    if stall_rc is None
+                    else f"stalled-timeout rc={stall_rc}"
+                )
                 completed, score = read_score(
                     result_dir, args.action_space, args.observation_type, args.model
                 )
                 rate = score / completed * 100 if completed else 0
                 logger.info(
-                    f"Rollout {i} done (stalled-timeout) — {completed} tasks, "
+                    f"Rollout {i} done ({stall_status}) — {completed} tasks, "
                     f"score {rate:.1f}% — {result_dir}"
                 )
 
