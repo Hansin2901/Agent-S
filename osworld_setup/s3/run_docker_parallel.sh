@@ -9,6 +9,7 @@ set -euo pipefail
 NUM_PARALLEL="${NUM_PARALLEL:-4}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-webtop-kde:osworld}"
 PROXY_CONFIG="${PROXY_CONFIG:-/home/hansin/projects/CUA/OSWorld/evaluation_examples/settings/proxy/dataimpulse.json}"
+# To disable the proxy injection, export PROXY_CONFIG="" before running.
 
 DOMAIN="${DOMAIN:-all}"
 TEST_META="${TEST_META:-/home/hansin/projects/CUA/Agent-S/osworld_setup/s3/test_diverse10_no_thunderbird.json}"
