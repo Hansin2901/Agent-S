@@ -139,6 +139,155 @@ def config() -> argparse.Namespace:
     return p.parse_args()
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def worker_label(idx: int) -> str:
+    return f"worker_{idx}"
+
+
+def build_cmd(idx: int, result_dir: str, args: argparse.Namespace) -> list:
+    """Build the run_local.py invocation for one Docker rollout."""
+    cmd = [
+        sys.executable, RUN_LOCAL,
+        "--provider_name", "docker",
+        "--path_to_vm", args.path_to_vm,
+        "--test_all_meta_path", args.test_all_meta_path,
+        "--test_config_base_dir", args.test_config_base_dir,
+        "--result_dir", result_dir,
+        "--action_space", args.action_space,
+        "--observation_type", args.observation_type,
+        "--screen_width", str(args.screen_width),
+        "--screen_height", str(args.screen_height),
+        "--sleep_after_execution", str(args.sleep_after_execution),
+        "--max_steps", str(args.max_steps),
+        "--max_trajectory_length", str(args.max_trajectory_length),
+        "--model", args.model,
+        "--model_provider", args.model_provider,
+        "--ground_provider", args.ground_provider,
+        "--ground_url", args.ground_url,
+        "--ground_model", args.ground_model,
+        "--grounding_width", str(args.grounding_width),
+        "--grounding_height", str(args.grounding_height),
+    ]
+    if args.model_url:
+        cmd += ["--model_url", args.model_url]
+    if args.model_api_key:
+        cmd += ["--model_api_key", args.model_api_key]
+    if args.model_temperature is not None:
+        cmd += ["--model_temperature", str(args.model_temperature)]
+    if args.ground_api_key:
+        cmd += ["--ground_api_key", args.ground_api_key]
+    if args.headless:
+        cmd.append("--headless")
+    if args.domain != "all":
+        cmd += ["--domain", args.domain]
+    if args.enable_memory_profiling:
+        cmd.append("--enable_memory_profiling")
+        cmd += ["--memory_sample_interval_sec", str(args.memory_sample_interval_sec)]
+        cmd += ["--memory_file_name", args.memory_file_name]
+        cmd += ["--run_memory_file_name", args.run_memory_file_name]
+        cmd += ["--memory_subdir", args.memory_subdir]
+    if args.enable_latency_profiling:
+        cmd.append("--enable_latency_profiling")
+        cmd += ["--latency_file_name", args.latency_file_name]
+        cmd += ["--run_latency_file_name", args.run_latency_file_name]
+        cmd += ["--latency_subdir", args.latency_subdir]
+    return cmd
+
+
+def child_env(parent_env: dict | None = None) -> dict:
+    """Build the env dict passed to each rollout subprocess.
+
+    Forwards OSWORLD_* and PROXY_CONFIG_FILE explicitly, with a default Docker
+    image so rollouts don't silently fall back to the upstream image.
+    """
+    base = dict(parent_env if parent_env is not None else os.environ)
+    base.setdefault("OSWORLD_DOCKER_IMAGE", DEFAULT_DOCKER_IMAGE)
+    return base
+
+
+def read_score(result_dir: str, action_space: str, obs_type: str, model: str) -> tuple:
+    target = os.path.join(result_dir, action_space, obs_type, model)
+    if not os.path.exists(target):
+        return 0, 0.0
+    scores = []
+    for domain in os.listdir(target):
+        domain_path = os.path.join(target, domain)
+        if not os.path.isdir(domain_path):
+            continue
+        for eid in os.listdir(domain_path):
+            result_file = os.path.join(domain_path, eid, "result.txt")
+            if os.path.exists(result_file):
+                try:
+                    scores.append(float(open(result_file).read().strip()))
+                except Exception:
+                    scores.append(0.0)
+    return len(scores), sum(scores)
+
+
+def read_rollout_progress(result_dir: str) -> dict | None:
+    progress_path = os.path.join(result_dir, ".rollout_progress.json")
+    if not os.path.exists(progress_path):
+        return None
+    try:
+        with open(progress_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict):
+            return payload
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _format_age_seconds(updated_at_iso: str | None) -> str:
+    if not updated_at_iso:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(updated_at_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+        return f"{age:.0f}s"
+    except ValueError:
+        return "?"
+
+
+def _parse_updated_at(updated_at_iso: str | None) -> float | None:
+    if not updated_at_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(updated_at_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def format_progress_line(rollout_idx: int, progress: dict | None) -> str:
+    label = worker_label(rollout_idx)
+    if not progress:
+        return f"  [{rollout_idx}] {label:<12} | initializing"
+
+    def _fmt_pair(left, right) -> str:
+        left_s = str(left) if left is not None else "?"
+        right_s = str(right) if right is not None else "?"
+        return f"{left_s}/{right_s}"
+
+    task_part = _fmt_pair(progress.get("task_index"), progress.get("task_total"))
+    step_part = _fmt_pair(progress.get("step_index"), progress.get("step_total"))
+    domain = progress.get("domain") or "-"
+    example_id = progress.get("example_id") or "-"
+    state = progress.get("state") or "running"
+    age = _format_age_seconds(progress.get("updated_at"))
+    return (
+        f"  [{rollout_idx}] {label:<12} | task {task_part:<9} | step {step_part:<9} "
+        f"| {domain}/{example_id} | {state} | {age}"
+    )
+
+
 def main() -> None:
     args = config()
     raise NotImplementedError("Filled in by Task 4")
