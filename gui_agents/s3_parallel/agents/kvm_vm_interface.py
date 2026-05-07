@@ -37,13 +37,18 @@ class KVMVMInterface(VMInterface):
         require_a11y_tree: bool = True,
         action_pause_seconds: float = 2.0,
         wait_action_seconds: float = 2.0,
-        server_port: int = 5000,
+        adopt_source_name: Optional[str] = None,
     ):
+        """If `adopt_source_name` is set, `spawn_vms(1)` adopts that
+        already-running libvirt domain (e.g. "Ubuntu0") instead of booting
+        a fresh VM from a base qcow2. Lets the orchestrator drive a
+        hand-managed round-0 source. n>1 with adopt is rejected (we only
+        have one existing domain to adopt)."""
         self.mgr = image_manager
         self.require_a11y_tree = require_a11y_tree
         self.action_pause_seconds = action_pause_seconds
         self.wait_action_seconds = wait_action_seconds
-        self.server_port = server_port
+        self.adopt_source_name = adopt_source_name
         self._records: Dict[str, _VMRecord] = {}
         self._controllers: Dict[str, PythonController] = {}
         self._round = 0
@@ -53,14 +58,25 @@ class KVMVMInterface(VMInterface):
     def _controller(self, vm_id: str) -> PythonController:
         if vm_id not in self._controllers:
             rec = self._records[vm_id]
+            # rec.ip / rec.port: source = guest IP:5000, clone = 127.0.0.1:host_port.
             self._controllers[vm_id] = PythonController(
-                vm_ip=rec.ip, server_port=self.server_port
+                vm_ip=rec.ip, server_port=rec.port
             )
         return self._controllers[vm_id]
 
     # -- VMInterface methods ------------------------------------------------
 
     def spawn_vms(self, n: int) -> List[VMHandle]:
+        if self.adopt_source_name is not None:
+            if n != 1:
+                raise ValueError(
+                    f"adopt-mode only supports n=1 (got n={n}); the orchestrator "
+                    f"calls spawn_vms(1) for round-0 seeding"
+                )
+            rec = self.mgr.adopt(self.adopt_source_name)
+            self._records[rec.vm_id] = rec
+            return [VMHandle(rec.vm_id)]
+
         handles: List[VMHandle] = []
         for _ in range(n):
             name = f"src-{uuid.uuid4().hex[:8]}"
