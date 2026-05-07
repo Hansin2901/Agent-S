@@ -35,6 +35,7 @@ class ParallelOrchestrator:
         enable_reflection: bool = True,
         vm_interface: Optional[VMInterface] = None,
         branch_round_timeout: Optional[float] = 300.0,
+        run_recorder=None,
     ):
         self.n_branches = n_branches
         self.depth = depth
@@ -48,6 +49,10 @@ class ParallelOrchestrator:
         self.vm_interface = vm_interface
         self.tot_agent = ToTAgent(tot_engine_params)
         self.branch_round_timeout = branch_round_timeout
+        # Optional persistence hook. When set, called per-round with all
+        # branch trajectories so the runner can dump screenshots/plans/
+        # actions to disk. None = no-op (back-compat with existing call sites).
+        self.run_recorder = run_recorder
 
     def _extract_single_action(self, actions):
         if (
@@ -284,6 +289,22 @@ class ParallelOrchestrator:
                     steps_used += round_depth
 
                 finally:
+                    # Persist all branches' trajectories before any cleanup
+                    # destroys their VMs. We need to do this in `finally` so
+                    # losers get recorded even if the selector raised.
+                    if self.run_recorder is not None:
+                        try:
+                            self.run_recorder.record_round_trajectories(
+                                round_index=_round + 1,
+                                trajectories=trajectories,
+                                winner_idx=winner_idx,
+                                round_handles=[h.vm_id for h in all_handles],
+                            )
+                        except Exception:
+                            logger.exception(
+                                "run_recorder.record_round_trajectories failed"
+                            )
+
                     if winner_idx is None:
                         self.vm_interface.shutdown_vms(all_handles)
                         winner_handle = None
