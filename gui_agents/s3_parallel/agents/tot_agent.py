@@ -2,7 +2,10 @@ import logging
 from typing import Iterable, List
 
 from gui_agents.s3.core.mllm import LMMAgent
-from gui_agents.s3.utils.common_utils import call_llm_formatted, split_thinking_response
+from gui_agents.s3.utils.common_utils import (
+    call_llm_formatted,
+    split_thinking_response,
+)
 from gui_agents.s3.utils.formatters import (
     INTEGER_ANSWER_FORMATTER,
     THOUGHTS_ANSWER_TAG_FORMATTER,
@@ -40,6 +43,19 @@ class ToTAgent:
             self.selector_agent,
             [THOUGHTS_ANSWER_TAG_FORMATTER, INTEGER_ANSWER_FORMATTER],
         )
+        # The selector model is required to wrap its reasoning in <thoughts>
+        # tags (see VLM_EVALUATOR_PROMPT_COMPARATIVE_BASELINE). The integer
+        # parser below ignores it, but we log the reasoning so post-hoc
+        # visualizations can show why the selector made its call.
+        _answer, thoughts = split_thinking_response(response)
+        if thoughts:
+            # Single-line for log-grep friendliness; replace newlines with \n.
+            logger.info(
+                "TOT_SELECTOR_THOUGHTS n=%d picked=%s thoughts=%s",
+                len(trajectories),
+                _answer,
+                thoughts.replace("\n", " \\n "),
+            )
         return self._parse_selected_index(response, len(trajectories))
 
     def _parse_selected_index(self, response: str, n_trajectories: int) -> int:
